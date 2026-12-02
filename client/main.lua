@@ -1,171 +1,116 @@
-local IsNew = false
+-- vanta-interior client: spawns a shell (a whole interior as one frozen object) for the local player and puts
+-- them at its door. Every qb-interior export is still here under the same name and signature; they are all
+-- built from the Shells table in shared/shells.lua instead of 130 copies of the same function.
+--
+-- Shells are only ever created on this client (not networked), so nothing here needs the server.
 
-RegisterNetEvent('qb-interior:client:SetNewState', function(bool)
-    IsNew = bool
-end)
--- Functions
+local MODEL_TIMEOUT = 10000 -- ms to wait for a shell model; a paid shell that isn't installed never loads
+local IsNew = false          -- the next furnished apartment is a new character's first spawn
+
+local function setNewState(bool) IsNew = bool == true end
+RegisterNetEvent('qb-interior:client:SetNewState', setNewState)
+AddEventHandler('vanta-interior:client:SetNewState', setNewState)
+
+local function copy(t)
+    local c = {}
+    for k, v in pairs(t) do c[k] = type(v) == 'table' and copy(v) or v end
+    return c
+end
+
+local function isCoords(spawn)
+    return (type(spawn) == 'table' or type(spawn) == 'vector3' or type(spawn) == 'vector4')
+        and tonumber(spawn.x) and tonumber(spawn.y) and tonumber(spawn.z)
+end
+
+--- Kept global (qb-interior had it global and some scripts call it).
 function TeleportToInterior(x, y, z, h)
     CreateThread(function()
-        SetEntityCoords(PlayerPedId(), x, y, z, 0, 0, 0, false)
+        SetEntityCoords(PlayerPedId(), x, y, z, false, false, false, false)
         SetEntityHeading(PlayerPedId(), h)
-
         Wait(100)
-
         DoScreenFadeIn(1000)
     end)
 end
 
-exports('DespawnInterior', function(objects, cb)
-    CreateThread(function()
-        for _, v in pairs(objects) do
-            if DoesEntityExist(v) then
-                DeleteEntity(v)
-            end
-        end
+local function loadModel(model)
+    local hash = type(model) == 'number' and model or joaat(model)
+    if not IsModelInCdimage(hash) then return nil end
+    RequestModel(hash)
+    local giveUp = GetGameTimer() + MODEL_TIMEOUT
+    while not HasModelLoaded(hash) do
+        if GetGameTimer() > giveUp then return nil end
+        Wait(50)
+    end
+    return hash
+end
 
-        cb()
-    end)
-end)
-
---Core Functions
-
-local function CreateShell(spawn, exitXYZH, model)
-    local objects = {}
-    local POIOffsets = {}
-    POIOffsets.exit = exitXYZH
+--- Spawns `model` at `spawn` and teleports the player to spawn + exit.
+--- Returns { objects, offsets } like qb-interior, or nil when the model doesn't exist (the screen fades back in
+--- instead of staying black forever, which is what qb-interior did for a shell that isn't installed).
+local function CreateShell(spawn, exit, model, points)
+    if not isCoords(spawn) or type(exit) ~= 'table' or not model then return nil end
     DoScreenFadeOut(500)
-    while not IsScreenFadedOut() do
-        Wait(10)
+    local fadeLimit = GetGameTimer() + 2000
+    while not IsScreenFadedOut() and GetGameTimer() < fadeLimit do Wait(10) end
+
+    local hash = loadModel(model)
+    if not hash then
+        print(('^3[vanta-interior] shell model %s is not installed^7'):format(tostring(model)))
+        DoScreenFadeIn(500)
+        return nil
     end
-    RequestModel(model)
-    while not HasModelLoaded(model) do
-        Wait(1000)
-    end
-    local house = CreateObject(model, spawn.x, spawn.y, spawn.z, false, false, false)
+
+    local house = CreateObject(hash, spawn.x, spawn.y, spawn.z, false, false, false)
     FreezeEntityPosition(house, true)
-    objects[#objects + 1] = house
-    TeleportToInterior(spawn.x + POIOffsets.exit.x, spawn.y + POIOffsets.exit.y, spawn.z + POIOffsets.exit.z, POIOffsets.exit.h)
-    return { objects, POIOffsets }
+    SetModelAsNoLongerNeeded(hash)
+
+    local offsets = { exit = { x = exit.x, y = exit.y, z = exit.z, h = exit.h or 0.0 } }
+    for name, point in pairs(points or {}) do offsets[name] = copy(point) end
+    TeleportToInterior(spawn.x + exit.x, spawn.y + exit.y, spawn.z + exit.z, exit.h or 0.0)
+    return { { house }, offsets }
 end
 
 exports('CreateShell', function(spawn, exitXYZH, model)
     return CreateShell(spawn, exitXYZH, model)
 end)
 
--- Starting Apartment
+exports('DespawnInterior', function(objects, cb)
+    CreateThread(function()
+        for _, v in pairs(type(objects) == 'table' and objects or {}) do
+            if DoesEntityExist(v) then DeleteEntity(v) end
+        end
+        if cb then cb() end -- functions from other resources arrive as callable tables
+    end)
+end)
 
-exports('CreateApartmentFurnished', function(spawn)
-    local exit = json.decode('{"x": 1.5, "y": -10.0, "z": 0, "h":358.50}')
-    local model = 'furnitured_midapart'
-    local obj = CreateShell(spawn, exit, model)
-    if obj and obj[2] then
-        obj[2].clothes = json.decode('{"x": -6.028, "y": -9.5, "z": 1.2, "h":2.263}')
-        obj[2].stash = json.decode('{"x": -7.305, "y": -3.922, "z": 0.5, "h":2.263}')
-        obj[2].logout = json.decode('{"x": -0.8, "y": 1.0, "z": 1.0, "h":2.263}')
-    end
-    if IsNew then
-        SetTimeout(750, function()
-            TriggerEvent('qb-clothes:client:CreateFirstCharacter')
-            IsNew = false
+--- The shell's model and offsets, for scripts that place things inside it.
+exports('GetShell', function(name)
+    local shell = Shells[name]
+    return shell and copy(shell) or nil
+end)
+
+-- One export per shell, named as in qb-interior.
+for name, shell in pairs(Shells) do
+    if name ~= 'CreateApartmentFurnished' then
+        exports(name, function(spawn)
+            return CreateShell(spawn, shell.exit, shell.model, shell.points)
         end)
     end
-    return { obj[1], obj[2] }
-end)
+end
 
-exports('CreateHouseRobbery', function(spawn)
-    local exit = json.decode('{"x": 1.46, "y": -10.33, "z": 1.06, "h": 0.39}')
-    local model = 'furnitured_midapart'
-    return CreateShell(spawn, exit, model)
-end)
-
--- Shells (in order by tier starting at 1)
-
-exports('CreateApartmentShell', function(spawn) --fix this
-    local exit = json.decode('{"x": 4.693, "y": -6.015, "z": 1.11, "h":358.634}')
-    local model = 'shell_v16low'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateTier1House', function(spawn)
-    local exit = json.decode('{"x": 1.561, "y": -14.305, "z": 1.147, "h":2.263}')
-    local model = 'shell_v16mid'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateTrevorsShell', function(spawn)
-    local exit = json.decode('{"x": 0.374, "y": -3.789, "z": 2.428, "h":358.633}')
-    local model = 'shell_trevor'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateCaravanShell', function(spawn)
-    local exit = json.decode('{"z":3.3, "y":-2.1, "x":-1.4, "h":358.633972168}')
-    local model = 'shell_trailer'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateLesterShell', function(spawn)
-    local exit = json.decode('{"x":-1.780, "y":-0.795, "z":1.1,"h":270.30}')
-    local model = 'shell_lester'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateRanchShell', function(spawn)
-    local exit = json.decode('{"x":-1.257, "y":-5.469, "z":2.5, "h":270.57,}')
-    local model = 'shell_ranch'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateContainer', function(spawn)
-    local exit = json.decode('{"x": 0.08, "y": -5.73, "z": 1.24, "h": 359.32}')
-    local model = 'container_shell'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateFurniMid', function(spawn)
-    local exit = json.decode('{"x": 1.46, "y": -10.33, "z": 1.06, "h": 0.39}')
-    local model = 'furnitured_midapart'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateFurniMotelModern', function(spawn)
-    local exit = json.decode('{"x": 4.98, "y": 4.35, "z": 1.16, "h": 179.79}')
-    local model = 'modernhotel_shell'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateFranklinAunt', function(spawn)
-    local exit = json.decode('{"x": -0.36, "y": -5.89, "z": 1.70, "h": 358.21}')
-    local model = 'shell_frankaunt'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateGarageMed', function(spawn)
-    local exit = json.decode('{"x": 13.90, "y": 1.63, "z": 1.0, "h": 87.05}')
-    local model = 'shell_garagemed'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateMichael', function(spawn)
-    local exit = json.decode('{"x": -9.49, "y": 5.54, "z": 9.91, "h": 270.86}')
-    local model = 'shell_michael'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateOffice1', function(spawn)
-    local exit = json.decode('{"x": 1.88, "y": 5.06, "z": 2.05, "h": 180.07}')
-    local model = 'shell_office1'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateStore1', function(spawn)
-    local exit = json.decode('{"x": -2.61, "y": -4.73, "z": 1.08, "h": 1.0}')
-    local model = 'shell_store1'
-    return CreateShell(spawn, exit, model)
-end)
-
-exports('CreateWarehouse1', function(spawn)
-    local exit = { x = -8.95, y = 0.51, z = 1.04, h = 268.82 }
-    local model = 'shell_warehouse1'
-    return CreateShell(spawn, exit, model)
+-- The starting apartment also sets up a brand-new character's clothes the first time.
+exports('CreateApartmentFurnished', function(spawn)
+    local shell = Shells.CreateApartmentFurnished
+    local data = CreateShell(spawn, shell.exit, shell.model, shell.points)
+    if data and IsNew then
+        IsNew = false
+        SetTimeout(750, function()
+            if GetResourceState('vanta-clothing') == 'started' then
+                TriggerEvent('vanta-clothing:client:CreateFirstCharacter')
+            else
+                TriggerEvent('qb-clothes:client:CreateFirstCharacter')
+            end
+        end)
+    end
+    return data
 end)
